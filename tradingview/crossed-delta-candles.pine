@@ -45,6 +45,16 @@ flatHour = input.int(16, "Flat By (New York)", minval=0, maxval=23, inline="flat
 flatMinute = input.int(10, "Minute", minval=0, maxval=59, inline="flat", group=group_acct)
 showStats = input.bool(true, "Show Results Table", group=group_acct)
 
+group_bias = "Bias Panel"
+showBias = input.bool(true, "Show Bias Panel", group=group_bias)
+biasPosition = input.string("Top Right", "Position", options=["Top Right", "Top Left", "Middle Right", "Bottom Left"], group=group_bias)
+biasSize = input.string("Normal", "Text Size", options=["Small", "Normal", "Large"], group=group_bias)
+neutralBand = input.float(0.25, "Neutral Band (Ratio)", minval=0.0, maxval=1.0, step=0.05, group=group_bias, tooltip="Readings between -this and +this show NEUTRAL. Beyond it shows BUY/SELL, and beyond the Strong Level shows STRONG BUY/SELL.")
+biasTf1 = input.timeframe("1", "Timeframe 1", group=group_bias)
+biasTf2 = input.timeframe("5", "Timeframe 2", group=group_bias)
+biasTf3 = input.timeframe("15", "Timeframe 3", group=group_bias)
+biasTf4 = input.timeframe("60", "Timeframe 4", group=group_bias, tooltip="The extra timeframes use the Close Location method, because Intrabar can't run inside another timeframe's data.")
+
 // --- Helper Functions ---
 // Positive pct blends a channel toward white, negative toward black, so the hue doesn't shift
 f_shift_channel(float ch, float p) =>
@@ -67,6 +77,23 @@ f_close_location_delta() =>
 
 f_money(float x) =>
     (x >= 0 ? "+$" : "-$") + str.tostring(math.abs(x), "#,##0")
+
+// Ratio -> heatmap color, shared by the candles and the bias panel
+f_bias_color(float r) =>
+    r > 0 ? color.from_gradient(r, 0, 1, c_neutral, c_strongBuy) : color.from_gradient(r, -1, 0, c_strongSell, c_neutral)
+
+f_bias_text(float r) =>
+    r >= strongLevel ? "STRONG BUY" : r >= neutralBand ? "BUY" : r <= -strongLevel ? "STRONG SELL" : r <= -neutralBand ? "SELL" : "NEUTRAL"
+
+// Pressure ratio from Close Location delta, for evaluating inside another timeframe's request
+f_pressure() =>
+    float d = f_close_location_delta()
+    float base = ta.sma(math.abs(d), smoothing_length) * gradientScale
+    base > 0 ? math.max(-1.0, math.min(1.0, ta.wma(d, smoothing_length) / base)) : 0.0
+
+f_tf_label(simple string tf) =>
+    int s = timeframe.in_seconds(tf)
+    s < 60 ? str.tostring(s) + "s" : s < 3600 ? str.tostring(math.round(s / 60)) + "m" : s < 86400 ? str.tostring(math.round(s / 3600)) + "h" : tf
 
 // --- Calculations ---
 // 1. Estimate Delta (buy volume - sell volume)
@@ -94,7 +121,7 @@ float ratio = normalizationFactor > 0 ? math.max(-1.0, math.min(1.0, smoothedDel
 
 // --- Color Logic ---
 // Base Body Color
-color bodyColor = ratio > 0 ? color.from_gradient(ratio, 0, 1, c_neutral, c_strongBuy) : color.from_gradient(ratio, -1, 0, c_strongSell, c_neutral)
+color bodyColor = f_bias_color(ratio)
 
 // Derived Outline & Wick Colors
 color colorOutline = useCustom ? f_adjust_brightness(bodyColor, outlinePct) : bodyColor
@@ -229,7 +256,7 @@ plot(tradeDir != 0 ? tradeQty : na, title="Trade Contracts", display=display.dat
 
 // --- Results Table ---
 // Closed trades on the loaded chart history, before commissions and slippage
-var table stats = table.new(position.top_right, 2, 6, bgcolor=color.new(color.black, 25), border_width=1)
+var table stats = table.new(position.bottom_right, 2, 6, bgcolor=color.new(color.black, 25), border_width=1)
 if showStats and barstate.islast
     int total = wins + losses
     table.cell(stats, 0, 0, "Crossed backtest", text_color=color.white, text_size=size.small)
@@ -244,6 +271,42 @@ if showStats and barstate.islast
     table.cell(stats, 1, 4, "-$" + str.tostring(maxDrawdown, "#,##0"), text_color=maxDrawdown >= maxLossLimit ? color.red : color.white, text_size=size.small)
     table.cell(stats, 0, 5, "Position", text_color=color.white, text_size=size.small)
     table.cell(stats, 1, 5, tradeDir == 1 ? "LONG " + str.tostring(tradeQty) : tradeDir == -1 ? "SHORT " + str.tostring(tradeQty) : "Flat", text_color=color.white, text_size=size.small)
+
+// --- Bias Panel ---
+// Live read of buy/sell pressure, updated on every tick (it doesn't wait for the bar to close)
+float bias1 = request.security(syminfo.tickerid, biasTf1, f_pressure())
+float bias2 = request.security(syminfo.tickerid, biasTf2, f_pressure())
+float bias3 = request.security(syminfo.tickerid, biasTf3, f_pressure())
+float bias4 = request.security(syminfo.tickerid, biasTf4, f_pressure())
+
+// Feed check: on a live feed the newest 1-minute bar opened under a minute ago.
+// TradingView's free CME feed runs 10 minutes behind, so its newest bar is ~10 minutes old.
+string feedTf = timeframe.in_seconds() >= 60 ? "1" : timeframe.period
+array<int> feedTimes = request.security_lower_tf(syminfo.tickerid, feedTf, time)
+int lastDataTime = array.size(feedTimes) > 0 ? array.last(feedTimes) : time
+float dataAgeMin = (timenow - lastDataTime) / 60000.0
+
+var table biasPanel = table.new(biasPosition == "Top Left" ? position.top_left : biasPosition == "Middle Right" ? position.middle_right : biasPosition == "Bottom Left" ? position.bottom_left : position.top_right, 2, 7, bgcolor=color.new(color.black, 25), border_width=1)
+if showBias and barstate.islast
+    string panelSize = biasSize == "Small" ? size.small : biasSize == "Large" ? size.large : size.normal
+    table.cell(biasPanel, 0, 0, "BIAS " + f_tf_label(timeframe.period), text_color=color.white, text_size=panelSize)
+    table.cell(biasPanel, 1, 0, f_bias_text(ratio) + " " + str.tostring(math.round(ratio * 100)) + "%", text_color=color.white, bgcolor=f_bias_color(ratio), text_size=panelSize)
+    table.cell(biasPanel, 0, 1, f_tf_label(biasTf1), text_color=color.white, text_size=panelSize)
+    table.cell(biasPanel, 1, 1, f_bias_text(bias1) + " " + str.tostring(math.round(bias1 * 100)) + "%", text_color=color.white, bgcolor=f_bias_color(bias1), text_size=panelSize)
+    table.cell(biasPanel, 0, 2, f_tf_label(biasTf2), text_color=color.white, text_size=panelSize)
+    table.cell(biasPanel, 1, 2, f_bias_text(bias2) + " " + str.tostring(math.round(bias2 * 100)) + "%", text_color=color.white, bgcolor=f_bias_color(bias2), text_size=panelSize)
+    table.cell(biasPanel, 0, 3, f_tf_label(biasTf3), text_color=color.white, text_size=panelSize)
+    table.cell(biasPanel, 1, 3, f_bias_text(bias3) + " " + str.tostring(math.round(bias3 * 100)) + "%", text_color=color.white, bgcolor=f_bias_color(bias3), text_size=panelSize)
+    table.cell(biasPanel, 0, 4, f_tf_label(biasTf4), text_color=color.white, text_size=panelSize)
+    table.cell(biasPanel, 1, 4, f_bias_text(bias4) + " " + str.tostring(math.round(bias4 * 100)) + "%", text_color=color.white, bgcolor=f_bias_color(bias4), text_size=panelSize)
+    int bullish = (bias1 >= neutralBand ? 1 : 0) + (bias2 >= neutralBand ? 1 : 0) + (bias3 >= neutralBand ? 1 : 0) + (bias4 >= neutralBand ? 1 : 0)
+    int bearish = (bias1 <= -neutralBand ? 1 : 0) + (bias2 <= -neutralBand ? 1 : 0) + (bias3 <= -neutralBand ? 1 : 0) + (bias4 <= -neutralBand ? 1 : 0)
+    table.cell(biasPanel, 0, 5, "Agree", text_color=color.white, text_size=panelSize)
+    table.cell(biasPanel, 1, 5, bullish == 4 ? "ALL BUY" : bearish == 4 ? "ALL SELL" : str.tostring(bullish) + " buy / " + str.tostring(bearish) + " sell", text_color=color.white, bgcolor=bullish == 4 ? c_strongBuy : bearish == 4 ? c_strongSell : na, text_size=panelSize)
+    string feedText = not barstate.isrealtime ? "NO LIVE TICKS" : dataAgeMin <= 3 ? "LIVE" : "DELAYED " + str.tostring(math.round(dataAgeMin)) + " MIN"
+    color feedColor = not barstate.isrealtime ? color.gray : dataAgeMin <= 3 ? color.new(color.green, 0) : color.new(color.orange, 0)
+    table.cell(biasPanel, 0, 6, "Feed", text_color=color.white, text_size=panelSize)
+    table.cell(biasPanel, 1, 6, feedText, text_color=color.white, bgcolor=feedColor, text_size=panelSize)
 
 // --- Alerts ---
 // Separate alerts: pick one of these as the condition
